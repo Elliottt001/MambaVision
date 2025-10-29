@@ -4,7 +4,7 @@ import numpy as np
 import torch
 import torchvision.datasets as dset
 import torchvision.transforms as transforms
-from torch._utils import _accumulate
+from itertools import accumulate as _accumulate
 from timm.data import IterableImageDataset, ImageDataset, create_loader, resolve_data_config, Mixup, FastCollateMixup, AugMixDataset
 
 

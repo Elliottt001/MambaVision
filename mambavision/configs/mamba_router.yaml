@@ -1,0 +1,24 @@
+# ConceptMixer 路由配置
+# 按照原始规划设计
+
+# Stage 启用配置
+enable_s3: true
+enable_s4: true
+
+# 插入策略: ("tail", null) 表示只在尾部插入
+s3_policy: ["tail", null]
+s4_policy: ["tail", null]
+
+# 路由参数
+k: 128              # 概念桶数量
+tau: 0.7            # Gumbel-Softmax 温度
+route_top_p: null   # Top-P 截断，null 表示不使用
+
+# 概念图谱参数
+graph_kind: "diag+lowrank"  # 图谱类型
+graph_rank: 4               # 低秩分量的秩
+residual_alpha: 0.5         # 残差连接权重
+
+# Free-Transformer 借鉴的全局潜变量 Z
+use_z: false        # 是否使用全局潜变量
+d_z: 64             # 潜变量维度

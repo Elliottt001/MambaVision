@@ -41,6 +41,15 @@ from utils.datasets import imagenet_lmdb_dataset
 from tensorboard import TensorboardLogger
 from models.mamba_vision import *
 
+# Try to import convert_splitbn_model if available
+try:
+    from timm.models import convert_splitbn_model
+except ImportError:
+    try:
+        from timm.models.helpers import convert_splitbn_model
+    except ImportError:
+        convert_splitbn_model = None  # Will handle this in the code
+
 try:
     from apex import amp
     from apex.parallel import DistributedDataParallel as ApexDDP
@@ -98,6 +107,8 @@ parser.add_argument('--tag', default='exp', type=str, metavar='TAG')
 group = parser.add_argument_group('Model parameters')
 group.add_argument('--model', default='gc_vit_tiny', type=str, metavar='MODEL',
                     help='Name of model to train (default: "gc_vit_tiny"')
+group.add_argument('--router-config', default='', type=str, metavar='PATH',
+                    help='Path to router configuration YAML file for ConceptMixer (default: none)')
 group.add_argument('--pretrained', action='store_true', default=False,
                     help='Start with pretrained version of specified network (if avail)')
 group.add_argument('--initial-checkpoint', default='', type=str, metavar='PATH',
@@ -350,6 +361,18 @@ group.add_argument('--mesa',  type=float, default=0.0,
 group.add_argument('--mesa-start-ratio',  type=float, default=0.25,
                     help='when to start MESA, ratio to total training time, def 0.25')
 
+# ConceptMixer loss weights - 按照原始规划
+group.add_argument('--w-entropy', type=float, default=1.0e-3,
+                    help='weight for router entropy loss')
+group.add_argument('--w-load', type=float, default=1.0e-3,
+                    help='weight for router load balance loss')
+group.add_argument('--w-kl', type=float, default=1.0e-3,
+                    help='weight for router KL budget loss (FT借鉴)')
+group.add_argument('--w-M', type=float, default=1.0e-4,
+                    help='weight for concept graph M norm regularization')
+group.add_argument('--kappa', type=float, default=1.0,
+                    help='KL budget per token in bits (FT借鉴)')
+
 kl_loss = torch.nn.KLDivLoss(reduction='batchmean').cuda()
 
 def kdloss(y, teacher_scores):
@@ -358,6 +381,80 @@ def kdloss(y, teacher_scores):
     q = torch.nn.functional.softmax(teacher_scores/T, dim=1)
     l_kl = 50.0*kl_loss(p, q)
     return l_kl
+
+# ============ 按照原始规划的 ConceptMixer 损失函数 ============
+
+def route_entropy_loss(R_list):
+    """负熵损失：鼓励路由分布的多样性"""
+    if not R_list:
+        return torch.tensor(0.0, device='cuda')
+    entropies = [s['route_entropy'] for s in R_list if 'route_entropy' in s]
+    if not entropies:
+        return torch.tensor(0.0, device='cuda')
+    return -torch.stack(entropies).mean()
+
+def route_load_balance_loss(R_list):
+    """负载均衡损失：鼓励桶负载的均匀分布"""
+    if not R_list:
+        return torch.tensor(0.0, device='cuda')
+    loads = [s['bucket_load'] for s in R_list if 'bucket_load' in s]
+    if not loads:
+        return torch.tensor(0.0, device='cuda')
+    
+    # 计算所有层的平均桶负载
+    all_loads = torch.stack([load.mean(dim=0) for load in loads])  # (num_layers, k)
+    mean_loads = all_loads.mean(dim=0)  # (k,)
+    
+    # 计算方差作为负载不均衡的度量
+    variance = torch.var(mean_loads)
+    return variance
+
+def route_kl_budget_loss(R_tensor, kappa_bits=1.0):
+    """
+    【借鉴自 Free-Transformer 的 free-bits 思想】：
+    把路由分布 R 相对均匀先验 U 的 KL 超出 kappa 的部分计入损失。
+    """
+    if R_tensor is None:
+        return torch.tensor(0.0, device='cuda')
+        
+    k = R_tensor.shape[-1]
+    U = 1.0 / k  # 均匀先验
+    
+    # 计算 KL 散度: KL(R || U)
+    log_R = torch.log(R_tensor + 1e-9)
+    log_U = torch.log(torch.tensor(U))
+    kl = (R_tensor * (log_R - log_U)).sum(dim=-1)  # (B,n)
+    
+    # 只对超出预算的部分计入损失
+    excess_kl = torch.relu(kl - kappa_bits)
+    return excess_kl.mean()
+
+def concept_graph_reg(M_norm_list, lambda_frob=1e-4):
+    """概念图 M 的范数正则化"""
+    if not M_norm_list:
+        return torch.tensor(0.0, device='cuda')
+    norms = [norm for norm in M_norm_list if norm is not None]
+    if not norms:
+        return torch.tensor(0.0, device='cuda')
+    return lambda_frob * torch.stack([torch.tensor(norm, device='cuda') for norm in norms]).mean()
+
+def collect_R_tensor(stats_list):
+    """从统计信息中收集所有的路由张量 R"""
+    if not stats_list:
+        return None
+    
+    # 寻找包含路由信息的统计
+    all_R = []
+    for stats in stats_list:
+        if isinstance(stats, dict) and 'R' in stats:
+            all_R.append(stats['R'])
+    
+    if not all_R:
+        return None
+    
+    # 合并所有层的路由张量
+    return torch.cat(all_R, dim=1)  # 在序列维度上合并
+
 
 def _parse_args():
     # Do we have a config file to parse?
@@ -424,6 +521,17 @@ def main():
                         "Install NVIDA apex or upgrade to PyTorch 1.6")
 
     utils.random_seed(args.seed, args.rank)
+    
+    # 按原始规划加载路由配置
+    router_cfg = None
+    if hasattr(args, 'router_config') and args.router_config:
+        import yaml
+        from models.mamba_vision import RouterCfg
+        
+        with open(args.router_config, 'r') as f:
+            router_params = yaml.safe_load(f)
+        router_cfg = RouterCfg(**router_params)
+    
     model = create_model(
         args.model,
         pretrained=args.pretrained,
@@ -435,7 +543,8 @@ def main():
         checkpoint_path=args.initial_checkpoint,
         attn_drop_rate=args.attn_drop_rate,
         drop_rate=args.drop_rate,
-        drop_path_rate=args.drop_path)
+        drop_path_rate=args.drop_path,
+        router_cfg=router_cfg)  # 传递路由配置
     
     if args.bfloat:
         args.dtype = torch.bfloat16
@@ -456,7 +565,10 @@ def main():
     # enable split bn (separate bn stats per batch-portion)
     if args.split_bn:
         assert num_aug_splits > 1 or args.resplit
-        model = convert_splitbn_model(model, max(num_aug_splits, 2))
+        if convert_splitbn_model is not None:
+            model = convert_splitbn_model(model, max(num_aug_splits, 2))
+        else:
+            _logger.warning('convert_splitbn_model not available, skipping split BN conversion')
 
     # move model to GPU, enable channels last layout if set
     model.cuda()
@@ -744,7 +856,8 @@ def main():
             train_metrics = train_one_epoch(
                 epoch, model, loader_train, optimizer, train_loss_fn, args,
                 lr_scheduler=lr_scheduler, saver=saver, output_dir=output_dir,
-                amp_autocast=amp_autocast, loss_scaler=loss_scaler, model_ema=model_ema, mixup_fn=mixup_fn)
+                amp_autocast=amp_autocast, loss_scaler=loss_scaler, model_ema=model_ema, 
+                mixup_fn=mixup_fn, log_writer=log_writer)  # 传递 log_writer
             # print(train_metrics.keys())
 
             if args.distributed and args.dist_bn in ('broadcast', 'reduce'):
@@ -819,7 +932,7 @@ def main():
 def train_one_epoch(
         epoch, model, loader, optimizer, loss_fn, args,
         lr_scheduler=None, saver=None, output_dir=None, amp_autocast=suppress,
-        loss_scaler=None, model_ema=None, mixup_fn=None):
+        loss_scaler=None, model_ema=None, mixup_fn=None, log_writer=None):
 
     if args.mixup_off_epoch and epoch >= args.mixup_off_epoch:
         if args.prefetcher and loader.mixup_enabled:
@@ -862,8 +975,35 @@ def train_one_epoch(
             input = input.contiguous(memory_format=torch.channels_last)
 
         with amp_autocast(dtype=args.dtype):
-            output = model(input)
-            loss = loss_fn(output, target)
+            # 按照原始规划：模型应该返回 (output, stats)
+            model_output = model(input)
+            if isinstance(model_output, tuple) and len(model_output) == 2:
+                output, stats = model_output
+            else:
+                output = model_output
+                stats = []
+            
+            # 主任务损失
+            task_loss = loss_fn(output, target)
+            loss = task_loss
+            
+            # 按照原始规划添加 ConceptMixer 损失
+            concept_losses = {}
+            if stats and hasattr(args, 'w_entropy'):
+                L_entropy = args.w_entropy * route_entropy_loss(stats)
+                L_load = args.w_load * route_load_balance_loss(stats)
+                L_kl = args.w_kl * route_kl_budget_loss(collect_R_tensor(stats), args.kappa)
+                L_M = args.w_M * concept_graph_reg([s.get('M_norm') for s in stats])
+                
+                loss = task_loss + L_entropy + L_load + L_kl + L_M
+                
+                # 记录各项损失用于 tensorboard
+                concept_losses = {
+                    'entropy': L_entropy,
+                    'load': L_load, 
+                    'kl': L_kl,
+                    'M': L_M
+                }
 
             if args.mesa>0.0:
                 if epoch/args.epochs > args.mesa_start_ratio:
@@ -933,6 +1073,13 @@ def train_one_epoch(
                         os.path.join(output_dir, 'train-batch-%d.jpg' % batch_idx),
                         padding=0,
                         normalize=True)
+                
+                # 按原始规划记录 ConceptMixer 统计信息到 tensorboard
+                if log_writer is not None and hasattr(log_writer, 'log_concept_mixer_stats'):
+                    if 'stats' in locals() and stats:
+                        log_writer.log_concept_mixer_stats(stats, step=num_updates)
+                    if 'concept_losses' in locals() and concept_losses:
+                        log_writer.log_concept_mixer_losses(concept_losses, step=num_updates)
 
         if saver is not None and args.recovery_interval and (
                 last_batch or (batch_idx + 1) % args.recovery_interval == 0):

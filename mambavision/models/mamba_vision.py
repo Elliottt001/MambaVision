@@ -26,7 +26,62 @@ import torch.nn.functional as F
 from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
 from einops import rearrange, repeat
 from .registry import register_pip_model
+from .concept_mixer import ConceptMixerBlock
 from pathlib import Path
+
+
+class RouterCfg:
+    """路由配置容器，按照原始规划设计"""
+    def __init__(self, enable_s3=True, enable_s4=True,
+                 s3_policy=("tail", None),   # ("every",2) / ("tail",None)
+                 s4_policy=("tail", None),
+                 k=128, tau=0.7, graph_kind='diag+lowrank',
+                 graph_rank=4, residual_alpha=0.5,
+                 route_top_p=None, use_z=False, d_z=64):
+        self.enable_s3 = enable_s3
+        self.enable_s4 = enable_s4
+        self.s3_policy = s3_policy
+        self.s4_policy = s4_policy
+        self.k = k
+        self.tau = tau
+        self.graph_kind = graph_kind
+        self.graph_rank = graph_rank
+        self.residual_alpha = residual_alpha
+        self.route_top_p = route_top_p
+        self.use_z = use_z
+        self.d_z = d_z
+
+
+def _attach_mixer_to_stage(stage_modules, dim, depth, policy, router_cfg):
+    """
+    按照原始规划：在 stage 中按策略插入 ConceptMixerBlock
+    stage_modules: List[nn.Module] —— 原有的 VisionMambaBlock 列表
+    policy: ("every", m) 或 ("tail", None)
+    返回：新的 nn.Sequential，按策略插入 ConceptMixerBlock
+    """
+    mode, val = policy
+    new_seq = []
+    for i, blk in enumerate(stage_modules):
+        new_seq.append(blk)
+        if mode == "every" and (i+1) % int(val) == 0:
+            new_seq.append(ConceptMixerBlock(
+                d=dim, k=router_cfg.k, tau=router_cfg.tau,
+                graph_kind=router_cfg.graph_kind,
+                graph_rank=router_cfg.graph_rank,
+                residual_alpha=router_cfg.residual_alpha,
+                route_top_p=router_cfg.route_top_p,
+                use_z=router_cfg.use_z, d_z=router_cfg.d_z  # FT 借鉴的开关
+            ))
+    if mode == "tail":
+        new_seq.append(ConceptMixerBlock(
+            d=dim, k=router_cfg.k, tau=router_cfg.tau,
+            graph_kind=router_cfg.graph_kind,
+            graph_rank=router_cfg.graph_rank,
+            residual_alpha=router_cfg.residual_alpha,
+            route_top_p=router_cfg.route_top_p,
+            use_z=router_cfg.use_z, d_z=router_cfg.d_z
+        ))
+    return nn.Sequential(*new_seq)
 
 
 def _cfg(url='', **kwargs):
@@ -601,6 +656,7 @@ class MambaVisionLayer(nn.Module):
 
     def forward(self, x):
         _, _, H, W = x.shape
+        stats = []  # 收集 ConceptMixer 统计信息
 
         if self.transformer_block:
             pad_r = (self.window_size - W % self.window_size) % self.window_size
@@ -613,14 +669,29 @@ class MambaVisionLayer(nn.Module):
             x = window_partition(x, self.window_size)
 
         for _, blk in enumerate(self.blocks):
-            x = blk(x)
+            blk_out = blk(x)
+            
+            # 如果 block 返回了 stats，收集它们
+            if isinstance(blk_out, tuple) and len(blk_out) == 2:
+                x, blk_stats = blk_out
+                if blk_stats:
+                    stats.append(blk_stats)
+            else:
+                x = blk_out
+                
         if self.transformer_block:
             x = window_reverse(x, self.window_size, Hp, Wp)
             if pad_r > 0 or pad_b > 0:
                 x = x[:, :, :H, :W].contiguous()
-        if self.downsample is None:
+                
+        if self.downsample is not None:
+            x = self.downsample(x)
+            
+        # 如果有 ConceptMixer 统计信息，返回 (x, stats)
+        if stats:
+            return x, stats
+        else:
             return x
-        return self.downsample(x)
 
 
 class MambaVision(nn.Module):
@@ -644,6 +715,7 @@ class MambaVision(nn.Module):
                  attn_drop_rate=0.,
                  layer_scale=None,
                  layer_scale_conv=None,
+                 router_cfg=None,
                  **kwargs):
         """
         Args:
@@ -662,13 +734,18 @@ class MambaVision(nn.Module):
             norm_layer: normalization layer.
             layer_scale: layer scaling coefficient.
             layer_scale_conv: conv layer scaling coefficient.
+            router_cfg: RouterCfg 配置对象，按原始规划设计
         """
         super().__init__()
         num_features = int(dim * 2 ** (len(depths) - 1))
         self.num_classes = num_classes
         self.patch_embed = PatchEmbed(in_chans=in_chans, in_dim=in_dim, dim=dim)
+        self.router_cfg = router_cfg
+        
         dpr = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
         self.levels = nn.ModuleList()
+        
+        # 按原始规划构建各 stage
         for i in range(len(depths)):
             conv = True if (i == 0 or i == 1) else False
             level = MambaVisionLayer(dim=int(dim * 2 ** i),
@@ -688,6 +765,23 @@ class MambaVision(nn.Module):
                                      transformer_blocks=list(range(depths[i]//2+1, depths[i])) if depths[i]%2!=0 else list(range(depths[i]//2, depths[i])),
                                      )
             self.levels.append(level)
+            
+        # 按原始规划在 stage3/4 插入 ConceptMixerBlock
+        if router_cfg:
+            if router_cfg.enable_s3 and len(self.levels) > 2:
+                stage3_modules = list(self.levels[2].blocks)
+                self.levels[2].blocks = _attach_mixer_to_stage(
+                    stage3_modules, int(dim * 2 ** 2), depths[2],
+                    router_cfg.s3_policy, router_cfg
+                )
+                
+            if router_cfg.enable_s4 and len(self.levels) > 3:
+                stage4_modules = list(self.levels[3].blocks)  
+                self.levels[3].blocks = _attach_mixer_to_stage(
+                    stage4_modules, int(dim * 2 ** 3), depths[3],
+                    router_cfg.s4_policy, router_cfg
+                )
+        
         self.norm = nn.BatchNorm2d(num_features)
         self.avgpool = nn.AdaptiveAvgPool2d(1)
         self.head = nn.Linear(num_features, num_classes) if num_classes > 0 else nn.Identity()
@@ -714,17 +808,33 @@ class MambaVision(nn.Module):
 
     def forward_features(self, x):
         x = self.patch_embed(x)
+        stats = []  # 按原始规划收集 ConceptMixer 统计信息
+        
         for level in self.levels:
-            x = level(x)
+            x_out = level(x)
+            
+            # 如果 level 返回了 stats，收集它们
+            if isinstance(x_out, tuple) and len(x_out) == 2:
+                x, level_stats = x_out
+                if level_stats:
+                    stats.extend(level_stats)
+            else:
+                x = x_out
+                
         x = self.norm(x)
         x = self.avgpool(x)
         x = torch.flatten(x, 1)
-        return x
+        return x, stats
 
     def forward(self, x):
-        x = self.forward_features(x)
+        x, stats = self.forward_features(x)
         x = self.head(x)
-        return x
+        
+        # 按原始规划：如果有 ConceptMixer 统计信息，返回 (output, stats)
+        if stats and self.router_cfg:
+            return x, stats
+        else:
+            return x
 
     def _load_state_dict(self, 
                          pretrained, 
@@ -864,6 +974,50 @@ def mamba_vision_B(pretrained=False, **kwargs):
     if pretrained:
         if not Path(model_path).is_file():
             url = model.default_cfg['url']
+            torch.hub.download_url_to_file(url=url, dst=model_path)
+        model._load_state_dict(model_path)
+    return model
+
+
+@register_pip_model
+@register_model
+def mambavision_tiny_router(pretrained=False, **kwargs):
+    """按照原始规划：注册带路由的 tiny 模型"""
+    model_path = kwargs.pop("model_path", "/tmp/mamba_vision_T.pth.tar")
+    depths = kwargs.pop("depths", [1, 3, 8, 4])
+    num_heads = kwargs.pop("num_heads", [2, 4, 8, 16])
+    window_size = kwargs.pop("window_size", [8, 8, 14, 7])
+    dim = kwargs.pop("dim", 80)
+    in_dim = kwargs.pop("in_dim", 32)
+    mlp_ratio = kwargs.pop("mlp_ratio", 4)
+    resolution = kwargs.pop("resolution", 224)
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.2)
+    
+    # 按原始规划：如果外部传入了 router_cfg，使用它；否则构建默认的
+    router_cfg = kwargs.pop("router_cfg", None)
+    if router_cfg is None:
+        router_cfg = RouterCfg(
+            enable_s3=True, enable_s4=True,
+            s3_policy=("tail", None), s4_policy=("tail", None),
+            k=128, tau=0.7,
+            graph_kind="diag+lowrank", graph_rank=4,
+            residual_alpha=0.5, route_top_p=None,
+            use_z=False, d_z=64
+        )
+    
+    model = MambaVision(depths=depths,
+                        num_heads=num_heads,
+                        window_size=window_size,
+                        dim=dim,
+                        in_dim=in_dim,
+                        mlp_ratio=mlp_ratio,
+                        resolution=resolution,
+                        drop_path_rate=drop_path_rate,
+                        router_cfg=router_cfg,
+                        **kwargs)
+    if pretrained:
+        if not Path(model_path).is_file():
+            url = 'https://huggingface.co/nvidia/MambaVision-T-1K/resolve/main/mambavision_tiny_1k.pth.tar'
             torch.hub.download_url_to_file(url=url, dst=model_path)
         model._load_state_dict(model_path)
     return model
