@@ -1025,6 +1025,94 @@ def mambavision_tiny_router(pretrained=False, **kwargs):
 
 @register_pip_model
 @register_model
+def mambavision_small_router(pretrained=False, **kwargs):
+    """按照原始规划：注册带路由的 small 模型"""
+    model_path = kwargs.pop("model_path", "/tmp/mamba_vision_S.pth.tar")
+    depths = kwargs.pop("depths", [3, 3, 7, 5])
+    num_heads = kwargs.pop("num_heads", [2, 4, 8, 16])
+    window_size = kwargs.pop("window_size", [8, 8, 14, 7])
+    dim = kwargs.pop("dim", 96)
+    in_dim = kwargs.pop("in_dim", 64)
+    mlp_ratio = kwargs.pop("mlp_ratio", 4)
+    resolution = kwargs.pop("resolution", 224)
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.2)
+    
+    # 路由配置
+    router_cfg = kwargs.pop("router_cfg", None)
+    if router_cfg is None:
+        router_cfg = RouterCfg(
+            enable_s3=True, enable_s4=True,
+            s3_policy=("tail", None), s4_policy=("tail", None),
+            k=128, tau=0.7,
+            graph_kind="diag+lowrank", graph_rank=4,
+            residual_alpha=0.5, route_top_p=None,
+            use_z=False, d_z=64
+        )
+    
+    model = MambaVision(depths=depths,
+                        num_heads=num_heads,
+                        window_size=window_size,
+                        dim=dim,
+                        in_dim=in_dim,
+                        mlp_ratio=mlp_ratio,
+                        resolution=resolution,
+                        drop_path_rate=drop_path_rate,
+                        router_cfg=router_cfg,
+                        **kwargs)
+    if pretrained:
+        if not Path(model_path).is_file():
+            url = 'https://huggingface.co/nvidia/MambaVision-S-1K/resolve/main/mambavision_small_1k.pth.tar'
+            torch.hub.download_url_to_file(url=url, dst=model_path)
+        model._load_state_dict(model_path)
+    return model
+
+
+@register_pip_model
+@register_model
+def mambavision_base_router(pretrained=False, **kwargs):
+    """按照原始规划：注册带路由的 base 模型"""
+    model_path = kwargs.pop("model_path", "/tmp/mamba_vision_B.pth.tar")
+    depths = kwargs.pop("depths", [3, 3, 10, 5])
+    num_heads = kwargs.pop("num_heads", [2, 4, 8, 16])
+    window_size = kwargs.pop("window_size", [8, 8, 14, 7])
+    dim = kwargs.pop("dim", 128)
+    in_dim = kwargs.pop("in_dim", 64)
+    mlp_ratio = kwargs.pop("mlp_ratio", 4)
+    resolution = kwargs.pop("resolution", 224)
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.3)
+    
+    # 路由配置
+    router_cfg = kwargs.pop("router_cfg", None)
+    if router_cfg is None:
+        router_cfg = RouterCfg(
+            enable_s3=True, enable_s4=True,
+            s3_policy=("tail", None), s4_policy=("tail", None),
+            k=128, tau=0.7,
+            graph_kind="diag+lowrank", graph_rank=4,
+            residual_alpha=0.5, route_top_p=None,
+            use_z=False, d_z=64
+        )
+    
+    model = MambaVision(depths=depths,
+                        num_heads=num_heads,
+                        window_size=window_size,
+                        dim=dim,
+                        in_dim=in_dim,
+                        mlp_ratio=mlp_ratio,
+                        resolution=resolution,
+                        drop_path_rate=drop_path_rate,
+                        router_cfg=router_cfg,
+                        **kwargs)
+    if pretrained:
+        if not Path(model_path).is_file():
+            url = 'https://huggingface.co/nvidia/MambaVision-B-1K/resolve/main/mambavision_base_1k.pth.tar'
+            torch.hub.download_url_to_file(url=url, dst=model_path)
+        model._load_state_dict(model_path)
+    return model
+
+
+@register_pip_model
+@register_model
 def mamba_vision_B_21k(pretrained=False, **kwargs):
     model_path = kwargs.pop("model_path", "/tmp/mamba_vision_B_21k.pth.tar")
     depths = kwargs.pop("depths", [3, 3, 10, 5])
@@ -1270,6 +1358,220 @@ def mamba_vision_L3_512_21k(pretrained=False, **kwargs):
     if pretrained:
         if not Path(model_path).is_file():
             url = model.default_cfg['url']
+            torch.hub.download_url_to_file(url=url, dst=model_path)
+        model._load_state_dict(model_path)
+    return model
+
+
+# ============================================
+# ConceptMixer Router版本模型
+# ============================================
+
+@register_pip_model
+@register_model
+def mamba_vision_T_router(pretrained=False, **kwargs):
+    """Tiny + ConceptMixer Router"""
+    model_path = kwargs.pop("model_path", "/tmp/mamba_vision_T.pth.tar")
+    depths = kwargs.pop("depths", [1, 3, 8, 4])
+    num_heads = kwargs.pop("num_heads", [2, 4, 8, 16])
+    window_size = kwargs.pop("window_size", [8, 8, 14, 7])
+    dim = kwargs.pop("dim", 80)
+    in_dim = kwargs.pop("in_dim", 32)
+    mlp_ratio = kwargs.pop("mlp_ratio", 4)
+    resolution = kwargs.pop("resolution", 224)
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.2)
+    
+    router_cfg = kwargs.pop("router_cfg", None)
+    if router_cfg is None:
+        router_cfg = RouterCfg(
+            enable_s3=True, enable_s4=True,
+            s3_policy=("tail", None), s4_policy=("tail", None),
+            k=128, tau=0.7, graph_kind="diag+lowrank", graph_rank=4,
+            residual_alpha=0.5, route_top_p=None, use_z=False, d_z=64
+        )
+    
+    model = MambaVision(depths=depths, num_heads=num_heads, window_size=window_size,
+                        dim=dim, in_dim=in_dim, mlp_ratio=mlp_ratio,
+                        resolution=resolution, drop_path_rate=drop_path_rate,
+                        router_cfg=router_cfg, **kwargs)
+    if pretrained:
+        if not Path(model_path).is_file():
+            url = 'https://huggingface.co/nvidia/MambaVision-T-1K/resolve/main/mambavision_tiny_1k.pth.tar'
+            torch.hub.download_url_to_file(url=url, dst=model_path)
+        model._load_state_dict(model_path)
+    return model
+
+
+@register_pip_model
+@register_model
+def mamba_vision_T2_router(pretrained=False, **kwargs):
+    """Tiny2 + ConceptMixer Router"""
+    model_path = kwargs.pop("model_path", "/tmp/mamba_vision_T2.pth.tar")
+    depths = kwargs.pop("depths", [1, 3, 11, 4])
+    num_heads = kwargs.pop("num_heads", [2, 4, 8, 16])
+    window_size = kwargs.pop("window_size", [8, 8, 14, 7])
+    dim = kwargs.pop("dim", 80)
+    in_dim = kwargs.pop("in_dim", 32)
+    mlp_ratio = kwargs.pop("mlp_ratio", 4)
+    resolution = kwargs.pop("resolution", 224)
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.2)
+    
+    router_cfg = kwargs.pop("router_cfg", None)
+    if router_cfg is None:
+        router_cfg = RouterCfg(
+            enable_s3=True, enable_s4=True,
+            s3_policy=("tail", None), s4_policy=("tail", None),
+            k=128, tau=0.7, graph_kind="diag+lowrank", graph_rank=4,
+            residual_alpha=0.5, route_top_p=None, use_z=False, d_z=64
+        )
+    
+    model = MambaVision(depths=depths, num_heads=num_heads, window_size=window_size,
+                        dim=dim, in_dim=in_dim, mlp_ratio=mlp_ratio,
+                        resolution=resolution, drop_path_rate=drop_path_rate,
+                        router_cfg=router_cfg, **kwargs)
+    if pretrained:
+        if not Path(model_path).is_file():
+            url = 'https://huggingface.co/nvidia/MambaVision-T2-1K/resolve/main/mambavision_tiny2_1k.pth.tar'
+            torch.hub.download_url_to_file(url=url, dst=model_path)
+        model._load_state_dict(model_path)
+    return model
+
+
+@register_pip_model
+@register_model
+def mamba_vision_S_router(pretrained=False, **kwargs):
+    """Small + ConceptMixer Router"""
+    model_path = kwargs.pop("model_path", "/tmp/mamba_vision_S.pth.tar")
+    depths = kwargs.pop("depths", [3, 3, 7, 5])
+    num_heads = kwargs.pop("num_heads", [2, 4, 8, 16])
+    window_size = kwargs.pop("window_size", [8, 8, 14, 7])
+    dim = kwargs.pop("dim", 96)
+    in_dim = kwargs.pop("in_dim", 64)
+    mlp_ratio = kwargs.pop("mlp_ratio", 4)
+    resolution = kwargs.pop("resolution", 224)
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.2)
+    
+    router_cfg = kwargs.pop("router_cfg", None)
+    if router_cfg is None:
+        router_cfg = RouterCfg(
+            enable_s3=True, enable_s4=True,
+            s3_policy=("tail", None), s4_policy=("tail", None),
+            k=128, tau=0.7, graph_kind="diag+lowrank", graph_rank=4,
+            residual_alpha=0.5, route_top_p=None, use_z=False, d_z=64
+        )
+    
+    model = MambaVision(depths=depths, num_heads=num_heads, window_size=window_size,
+                        dim=dim, in_dim=in_dim, mlp_ratio=mlp_ratio,
+                        resolution=resolution, drop_path_rate=drop_path_rate,
+                        router_cfg=router_cfg, **kwargs)
+    if pretrained:
+        if not Path(model_path).is_file():
+            url = 'https://huggingface.co/nvidia/MambaVision-S-1K/resolve/main/mambavision_small_1k.pth.tar'
+            torch.hub.download_url_to_file(url=url, dst=model_path)
+        model._load_state_dict(model_path)
+    return model
+
+
+@register_pip_model
+@register_model
+def mamba_vision_B_router(pretrained=False, **kwargs):
+    """Base + ConceptMixer Router"""
+    model_path = kwargs.pop("model_path", "/tmp/mamba_vision_B.pth.tar")
+    depths = kwargs.pop("depths", [3, 3, 10, 5])
+    num_heads = kwargs.pop("num_heads", [2, 4, 8, 16])
+    window_size = kwargs.pop("window_size", [8, 8, 14, 7])
+    dim = kwargs.pop("dim", 128)
+    in_dim = kwargs.pop("in_dim", 64)
+    mlp_ratio = kwargs.pop("mlp_ratio", 4)
+    resolution = kwargs.pop("resolution", 224)
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.3)
+    
+    router_cfg = kwargs.pop("router_cfg", None)
+    if router_cfg is None:
+        router_cfg = RouterCfg(
+            enable_s3=True, enable_s4=True,
+            s3_policy=("tail", None), s4_policy=("tail", None),
+            k=128, tau=0.7, graph_kind="diag+lowrank", graph_rank=4,
+            residual_alpha=0.5, route_top_p=None, use_z=False, d_z=64
+        )
+    
+    model = MambaVision(depths=depths, num_heads=num_heads, window_size=window_size,
+                        dim=dim, in_dim=in_dim, mlp_ratio=mlp_ratio,
+                        resolution=resolution, drop_path_rate=drop_path_rate,
+                        router_cfg=router_cfg, **kwargs)
+    if pretrained:
+        if not Path(model_path).is_file():
+            url = 'https://huggingface.co/nvidia/MambaVision-B-1K/resolve/main/mambavision_base_1k.pth.tar'
+            torch.hub.download_url_to_file(url=url, dst=model_path)
+        model._load_state_dict(model_path)
+    return model
+
+
+@register_pip_model
+@register_model
+def mamba_vision_L_router(pretrained=False, **kwargs):
+    """Large + ConceptMixer Router"""
+    model_path = kwargs.pop("model_path", "/tmp/mamba_vision_L.pth.tar")
+    depths = kwargs.pop("depths", [3, 4, 16, 8])
+    num_heads = kwargs.pop("num_heads", [4, 8, 16, 32])
+    window_size = kwargs.pop("window_size", [8, 8, 16, 8])
+    dim = kwargs.pop("dim", 196)
+    in_dim = kwargs.pop("in_dim", 64)
+    mlp_ratio = kwargs.pop("mlp_ratio", 4)
+    resolution = kwargs.pop("resolution", 224)
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.5)
+    
+    router_cfg = kwargs.pop("router_cfg", None)
+    if router_cfg is None:
+        router_cfg = RouterCfg(
+            enable_s3=True, enable_s4=True,
+            s3_policy=("tail", None), s4_policy=("tail", None),
+            k=128, tau=0.7, graph_kind="diag+lowrank", graph_rank=4,
+            residual_alpha=0.5, route_top_p=None, use_z=False, d_z=64
+        )
+    
+    model = MambaVision(depths=depths, num_heads=num_heads, window_size=window_size,
+                        dim=dim, in_dim=in_dim, mlp_ratio=mlp_ratio,
+                        resolution=resolution, drop_path_rate=drop_path_rate,
+                        router_cfg=router_cfg, **kwargs)
+    if pretrained:
+        if not Path(model_path).is_file():
+            url = 'https://huggingface.co/nvidia/MambaVision-L-1K/resolve/main/mambavision_large_1k.pth.tar'
+            torch.hub.download_url_to_file(url=url, dst=model_path)
+        model._load_state_dict(model_path)
+    return model
+
+
+@register_pip_model
+@register_model
+def mamba_vision_L2_router(pretrained=False, **kwargs):
+    """Large2 + ConceptMixer Router"""
+    model_path = kwargs.pop("model_path", "/tmp/mamba_vision_L2.pth.tar")
+    depths = kwargs.pop("depths", [3, 4, 20, 8])
+    num_heads = kwargs.pop("num_heads", [4, 8, 16, 32])
+    window_size = kwargs.pop("window_size", [8, 8, 16, 8])
+    dim = kwargs.pop("dim", 196)
+    in_dim = kwargs.pop("in_dim", 64)
+    mlp_ratio = kwargs.pop("mlp_ratio", 4)
+    resolution = kwargs.pop("resolution", 224)
+    drop_path_rate = kwargs.pop("drop_path_rate", 0.5)
+    
+    router_cfg = kwargs.pop("router_cfg", None)
+    if router_cfg is None:
+        router_cfg = RouterCfg(
+            enable_s3=True, enable_s4=True,
+            s3_policy=("tail", None), s4_policy=("tail", None),
+            k=128, tau=0.7, graph_kind="diag+lowrank", graph_rank=4,
+            residual_alpha=0.5, route_top_p=None, use_z=False, d_z=64
+        )
+    
+    model = MambaVision(depths=depths, num_heads=num_heads, window_size=window_size,
+                        dim=dim, in_dim=in_dim, mlp_ratio=mlp_ratio,
+                        resolution=resolution, drop_path_rate=drop_path_rate,
+                        router_cfg=router_cfg, **kwargs)
+    if pretrained:
+        if not Path(model_path).is_file():
+            url = 'https://huggingface.co/nvidia/MambaVision-L2-1K/resolve/main/mambavision_large2_1k.pth.tar'
             torch.hub.download_url_to_file(url=url, dst=model_path)
         model._load_state_dict(model_path)
     return model
