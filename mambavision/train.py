@@ -971,6 +971,11 @@ def train_one_epoch(
             input, target = input.cuda(), target.cuda()
             if mixup_fn is not None:
                 input, target = mixup_fn(input, target)
+        
+        if torch.isnan(input).any() or torch.isinf(input).any():
+            _logger.error(f"NaN/Inf detected in input data at epoch {epoch}, batch {batch_idx}. Stopping training.")
+            exit(1)
+
         if args.channels_last:
             input = input.contiguous(memory_format=torch.channels_last)
 
@@ -983,6 +988,10 @@ def train_one_epoch(
                 output = model_output
                 stats = []
             
+            if torch.isnan(output).any():
+                _logger.error(f"NaN detected in output logits at epoch {epoch}, batch {batch_idx}. Stopping training.")
+                exit(1)
+
             # 主任务损失
             task_loss = loss_fn(output, target)
             loss = task_loss
@@ -1119,10 +1128,30 @@ def validate(model, loader, loss_fn, args, amp_autocast=suppress, log_suffix='')
             if args.channels_last:
                 input = input.contiguous(memory_format=torch.channels_last)
 
-            with amp_autocast(dtype=args.dtype):
-                output = model(input)
+            # ===== 检查1: 验证集输入数据是否有问题 =====
+            if torch.isnan(input).any() or torch.isinf(input).any():
+                _logger.error(f"[VALIDATE] NaN/Inf in input at batch {batch_idx}")
+                _logger.error(f"  Input stats: min={input.min():.4f}, max={input.max():.4f}, mean={input.mean():.4f}")
+                exit(1)
+
+            # ===== 检查2: 验证集标签是否超出范围 =====
+            if target.min() < 0 or target.max() >= args.num_classes:
+                _logger.error(f"[VALIDATE] Label out of range at batch {batch_idx}")
+                _logger.error(f"  Target range: min={target.min()}, max={target.max()}, expected: [0, {args.num_classes-1}]")
+                _logger.error(f"  Target values: {target.cpu().numpy()}")
+                exit(1)
+
+            # 验证阶段禁用AMP，强制使用float32避免数值累积误差导致NaN
+            # 不使用 amp_autocast，直接进行前向传播
+            output = model(input)
             if isinstance(output, (tuple, list)):
                 output = output[0]
+
+            # ===== 检查3: 模型输出是否有问题 =====
+            if torch.isnan(output).any() or torch.isinf(output).any():
+                _logger.error(f"[VALIDATE] NaN/Inf in output at batch {batch_idx}")
+                _logger.error(f"  Output stats: min={output.min():.4f}, max={output.max():.4f}, mean={output.mean():.4f}")
+                exit(1)
 
             # augmentation reduction
             reduce_factor = args.tta
@@ -1131,6 +1160,15 @@ def validate(model, loader, loss_fn, args, amp_autocast=suppress, log_suffix='')
                 target = target[0:target.size(0):reduce_factor]
 
             loss = loss_fn(output, target)
+            
+            # ===== 检查4: loss计算结果是否有问题 =====
+            if torch.isnan(loss).any() or torch.isinf(loss).any():
+                _logger.error(f"[VALIDATE] NaN/Inf in loss at batch {batch_idx}")
+                _logger.error(f"  Loss value: {loss.item()}")
+                _logger.error(f"  Output shape: {output.shape}, Target shape: {target.shape}")
+                _logger.error(f"  Output stats: min={output.min():.4f}, max={output.max():.4f}")
+                _logger.error(f"  Target: {target.cpu().numpy()}")
+                exit(1)
             acc1, acc5 = utils.accuracy(output, target, topk=(1, 5))
 
             if args.distributed:
